@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.Assert.fail;
 
 import java.time.Duration;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import com.coreoz.wisp.schedule.Schedule;
@@ -13,6 +14,7 @@ import org.junit.Test;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import com.coreoz.wisp.Utils.LatchJob;
 import com.coreoz.wisp.Utils.SingleJob;
 import com.coreoz.wisp.schedule.Schedules;
 import com.coreoz.wisp.stats.SchedulerStats;
@@ -21,6 +23,12 @@ import com.coreoz.wisp.time.SystemTimeProvider;
 public class SchedulerTest {
 
 	private static final Logger logger = LoggerFactory.getLogger(SchedulerTest.class);
+
+	/**
+	 * Safety net for synchronization-based waits: it is never the success criterion,
+	 * only a generous guard so a broken scheduling cannot hang the suite.
+	 */
+	private static final long GUARD_TIMEOUT_IN_MILLIS = Duration.ofSeconds(10).toMillis();
 
 	@Test
 	public void check_that_two_job_cannot_be_scheduled_with_the_same_name() {
@@ -239,18 +247,23 @@ public class SchedulerTest {
 	@Test
 	public void exception_in_job_should_not_prevent_the_job_from_being_executed_again() throws InterruptedException {
 		Scheduler scheduler = new Scheduler();
-
-		Runnable runnable = () -> { throw new RuntimeException("Excepted exception"); };
+		LatchJob failingJob = LatchJob.counting(2, () -> { throw new RuntimeException("Excepted exception"); });
 
 		Job job = scheduler.schedule(
-			runnable,
+			failingJob,
 			Schedules.afterInitialDelay(
 				Schedules.fixedDelaySchedule(Duration.ofMillis(5)),
 				Duration.ZERO
 			)
 		);
-		Thread.sleep(150L);
-		scheduler.gracefullyShutdown();
+
+		try {
+			assertThat(failingJob.awaitExecutions(GUARD_TIMEOUT_IN_MILLIS, TimeUnit.MILLISECONDS))
+				.as("the failing job should have been executed at least twice")
+				.isTrue();
+		} finally {
+			scheduler.gracefullyShutdown();
+		}
 
 		assertThat(job.executionsCount()).isGreaterThan(1);
 	}
@@ -281,15 +294,33 @@ public class SchedulerTest {
 	@Test
 	public void check_that_a_long_running_job_does_not_prevent_other_jobs_to_run() throws InterruptedException {
 		Scheduler scheduler = new Scheduler();
+		LatchJob longRunningJob = LatchJob.blocking();
 
 		Job job = scheduler.schedule(Utils.doNothing(), Schedules.fixedDelaySchedule(Duration.ofMillis(10)));
-		Thread.sleep(25L);
-		scheduler.schedule(Utils.TASK_THAT_SLEEPS_FOR_200MS, Schedules.fixedDelaySchedule(Duration.ofMillis(1)));
-		long countBeforeSleep = job.executionsCount();
-		Thread.sleep(50L);
-		scheduler.gracefullyShutdown();
+		scheduler.schedule(longRunningJob, Schedules.fixedDelaySchedule(Duration.ofMillis(1)));
 
-		assertThat(job.executionsCount() - countBeforeSleep).isGreaterThan(3);
+		try {
+			assertThat(longRunningJob.awaitExecutions(GUARD_TIMEOUT_IN_MILLIS, TimeUnit.MILLISECONDS))
+				.as("the long running job should have started")
+				.isTrue();
+
+			int countBefore = job.executionsCount();
+			waitOn(
+				job,
+				() -> job.executionsCount() >= countBefore + 4 || !longRunningJob.isRunning(),
+				GUARD_TIMEOUT_IN_MILLIS
+			);
+
+			assertThat(job.executionsCount())
+				.as("other jobs should be executed while the long running job is still running")
+				.isGreaterThanOrEqualTo(countBefore + 4);
+			assertThat(longRunningJob.isRunning())
+				.as("the long running job should still be running")
+				.isTrue();
+		} finally {
+			longRunningJob.release();
+			scheduler.gracefullyShutdown();
+		}
 	}
 
 	@Test

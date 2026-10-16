@@ -1,6 +1,7 @@
 package com.coreoz.wisp;
 
 import static com.coreoz.wisp.Utils.doNothing;
+import static com.coreoz.wisp.Utils.waitOn;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.Assert.fail;
 
@@ -14,6 +15,7 @@ import java.util.concurrent.TimeoutException;
 
 import org.junit.Test;
 
+import com.coreoz.wisp.Utils.LatchJob;
 import com.coreoz.wisp.Utils.SingleJob;
 import com.coreoz.wisp.schedule.Schedules;
 
@@ -23,6 +25,12 @@ import lombok.Value;
  * Tests about {@link Scheduler#cancel(String)} only
  */
 public class SchedulerCancelTest {
+
+	/**
+	 * Safety net for synchronization-based waits: it is never the success criterion,
+	 * only a generous guard so a broken scheduling cannot hang the suite.
+	 */
+	private static final long GUARD_TIMEOUT_IN_MILLIS = Duration.ofSeconds(10).toMillis();
 
 	@Test
 	public void cancel_should_throw_IllegalArgumentException_if_the_job_name_does_not_exist() {
@@ -95,35 +103,42 @@ public class SchedulerCancelTest {
 		Scheduler scheduler = new Scheduler(SchedulerConfig.builder().maxThreads(1).build());
 
 		SingleJob jobProcess1 = new SingleJob();
-		SingleJob jobProcess2 = new SingleJob() {
-			@Override
-			public void run() {
-				try {
-					Thread.sleep(200);
-					super.run();
-				} catch (InterruptedException e) {
-					throw new RuntimeException("Should not be interrupted", e);
-				}
-			}
-		};
+		LatchJob jobProcess2 = LatchJob.blocking();
 
 		Job job1 = scheduler.schedule(jobProcess1, Schedules.fixedDelaySchedule(Duration.ofMillis(1)));
 		Job job2 = scheduler.schedule(jobProcess2, Schedules.fixedDelaySchedule(Duration.ofMillis(1)));
 
-		Thread.sleep(20);
+		try {
+			// the job to cancel must be effectively running before it can be cancelled
+			assertThat(jobProcess2.awaitExecutions(GUARD_TIMEOUT_IN_MILLIS, TimeUnit.MILLISECONDS))
+				.as("the job to cancel should have started")
+				.isTrue();
+			assertThat(job2.status()).isEqualTo(JobStatus.RUNNING);
 
-		int job1ExecutionsCount = job1.executionsCount();
-		assertThat(job2.executionsCount()).isEqualTo(0);
+			// the only thread is busy with job2, so job1 cannot progress anymore
+			int job1ExecutionsCount = job1.executionsCount();
 
-		scheduler.cancel(job2.name()).toCompletableFuture().get(1, TimeUnit.SECONDS);
+			// the cancellation cannot complete while the job is still running
+			CompletionStage<Job> cancelStage = scheduler.cancel(job2.name());
+			assertThat(cancelStage.toCompletableFuture().isDone())
+				.as("the cancellation should not complete while the job is still running")
+				.isFalse();
 
-		Thread.sleep(60);
-		scheduler.gracefullyShutdown();
+			// let the running job finish: the cancellation can then complete
+			jobProcess2.release();
+			cancelStage.toCompletableFuture().get(GUARD_TIMEOUT_IN_MILLIS, TimeUnit.MILLISECONDS);
 
-		assertThat(job2.executionsCount()).isEqualTo(1);
-		assertThat(jobProcess2.countExecuted.get()).isEqualTo(1);
-		// after job 2 is cancelled, job 1 should have been executed at least 3 times
-		assertThat(job1.executionsCount()).isGreaterThan(job1ExecutionsCount + 3);
+			assertThat(job2.executionsCount()).isEqualTo(1);
+			assertThat(jobProcess2.countExecuted.get()).isEqualTo(1);
+
+			// once the cancelled job is done, the other job should run again
+			// (at least 4 more executions, as in the original test)
+			waitOn(jobProcess1, () -> job1.executionsCount() >= job1ExecutionsCount + 4, GUARD_TIMEOUT_IN_MILLIS);
+			assertThat(job1.executionsCount()).isGreaterThanOrEqualTo(job1ExecutionsCount + 4);
+		} finally {
+			jobProcess2.release();
+			scheduler.gracefullyShutdown();
+		}
 	}
 
 	@Test
