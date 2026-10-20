@@ -64,21 +64,33 @@ public class SchedulerCancelTest {
 	@Test
 	public void second_cancel_should_return_either_the_first_promise_or_either_a_completed_future() throws Exception {
 		Scheduler scheduler = new Scheduler(SchedulerConfig.builder().maxThreads(1).build());
-		scheduler.schedule("job", Utils.TASK_THAT_SLEEPS_FOR_200MS, Schedules.fixedDelaySchedule(Duration.ofMillis(1)));
+		LatchJob jobProcess = LatchJob.blocking();
+		Job job = scheduler.schedule("job", jobProcess, Schedules.fixedDelaySchedule(Duration.ofMillis(1)));
 
-		// so the job can start executing
-		Thread.sleep(20L);
+		try {
+			// the job must be effectively running, otherwise the cancellation would complete
+			// immediately and the second cancellation would not return the first promise
+			assertThat(jobProcess.awaitExecutions(GUARD_TIMEOUT_IN_MILLIS, TimeUnit.MILLISECONDS))
+				.as("the job to cancel should have started")
+				.isTrue();
+			assertThat(job.status()).isEqualTo(JobStatus.RUNNING);
 
-		CompletionStage<Job> cancelFuture = scheduler.cancel("job");
-		CompletionStage<Job> otherCancelFuture = scheduler.cancel("job");
-		assertThat(cancelFuture).isSameAs(otherCancelFuture);
+			CompletionStage<Job> cancelFuture = scheduler.cancel("job");
+			CompletionStage<Job> otherCancelFuture = scheduler.cancel("job");
+			assertThat(cancelFuture).isSameAs(otherCancelFuture);
+			assertThat(cancelFuture.toCompletableFuture().isDone())
+				.as("the cancellation should not complete while the job is still running")
+				.isFalse();
 
-		cancelFuture.toCompletableFuture().get(1, TimeUnit.SECONDS);
+			jobProcess.release();
+			cancelFuture.toCompletableFuture().get(GUARD_TIMEOUT_IN_MILLIS, TimeUnit.MILLISECONDS);
 
-		CompletionStage<Job> lastCancelFuture = scheduler.cancel("job");
-		assertThat(lastCancelFuture.toCompletableFuture().isDone()).isTrue();
-
-		scheduler.gracefullyShutdown();
+			CompletionStage<Job> lastCancelFuture = scheduler.cancel("job");
+			assertThat(lastCancelFuture.toCompletableFuture().isDone()).isTrue();
+		} finally {
+			jobProcess.release();
+			scheduler.gracefullyShutdown();
+		}
 	}
 
 	@Test
@@ -144,31 +156,35 @@ public class SchedulerCancelTest {
 	@Test
 	public void a_job_should_be_cancelled_immediatly_if_it_has_the_status_ready() throws InterruptedException, ExecutionException, TimeoutException {
 		Scheduler scheduler = new Scheduler(SchedulerConfig.builder().maxThreads(1).build());
+		LatchJob longJobProcess = LatchJob.blocking();
 
-		SingleJob jobProcess1 = new SingleJob();
-		SingleJob jobProcess2 = new SingleJob() {
-			@Override
-			public void run() {
-				try {
-					Thread.sleep(300);
-					super.run();
-				} catch (InterruptedException e) {
-					throw new RuntimeException("Should not be interrupted", e);
-				}
-			}
-		};
+		try {
+			Job longJob = scheduler.schedule("Job 2", longJobProcess, Schedules.fixedDelaySchedule(Duration.ofMillis(1)));
 
-		Job job1 = scheduler.schedule("Job 1", jobProcess1, Schedules.fixedDelaySchedule(Duration.ofMillis(1)));
-		scheduler.schedule("Job 2", jobProcess2, Schedules.fixedDelaySchedule(Duration.ofMillis(1)));
+			// the long job occupies the only thread of the pool
+			assertThat(longJobProcess.awaitExecutions(GUARD_TIMEOUT_IN_MILLIS, TimeUnit.MILLISECONDS))
+				.as("the long job should have started")
+				.isTrue();
+			assertThat(longJob.status()).isEqualTo(JobStatus.RUNNING);
 
-		Thread.sleep(30);
-		assertThat(job1.status()).isEqualTo(JobStatus.READY);
+			Job readyJob = scheduler.schedule("Job 1", doNothing(), Schedules.fixedDelaySchedule(Duration.ofMillis(1)));
 
-		long timeBeforeCancel = System.currentTimeMillis();
-		scheduler.cancel(job1.name()).toCompletableFuture().get(1, TimeUnit.SECONDS);
-		assertThat(timeBeforeCancel - System.currentTimeMillis()).isLessThan(50L);
+			// no thread is available, so the second job can only be READY
+			waitOn(scheduler, () -> readyJob.status() == JobStatus.READY, GUARD_TIMEOUT_IN_MILLIS);
+			assertThat(readyJob.status()).isEqualTo(JobStatus.READY);
 
-		scheduler.gracefullyShutdown();
+			// the cancellation completes while the long job is still running: this proves that
+			// a READY job is cancelled immediately, without waiting for the pool thread
+			scheduler.cancel(readyJob.name()).toCompletableFuture().get(GUARD_TIMEOUT_IN_MILLIS, TimeUnit.MILLISECONDS);
+
+			assertThat(longJobProcess.isRunning())
+				.as("the long job should still be running when the cancellation completes")
+				.isTrue();
+			assertThat(readyJob.executionsCount()).isZero();
+		} finally {
+			longJobProcess.release();
+			scheduler.gracefullyShutdown();
+		}
 	}
 
 	@Test
@@ -185,9 +201,14 @@ public class SchedulerCancelTest {
 		Scheduler scheduler = new Scheduler();
 
 		Job job = scheduler.schedule("job", doNothing(), Schedules.fixedDelaySchedule(Duration.ofMillis(1)));
-		Thread.sleep(25L);
 
-		scheduler.cancel("job").toCompletableFuture().get(1, TimeUnit.SECONDS);
+		// the stats are only meaningful once the job has been effectively executed
+		waitOn(scheduler, () -> job.executionsCount() >= 1, GUARD_TIMEOUT_IN_MILLIS);
+		assertThat(job.executionsCount())
+			.as("the job must have been executed at least once before being cancelled")
+			.isGreaterThanOrEqualTo(1);
+
+		scheduler.cancel("job").toCompletableFuture().get(GUARD_TIMEOUT_IN_MILLIS, TimeUnit.MILLISECONDS);
 		Job newJob = scheduler.schedule("job", doNothing(), Schedules.fixedDelaySchedule(Duration.ofMillis(1)));
 		scheduler.gracefullyShutdown();
 
@@ -200,9 +221,14 @@ public class SchedulerCancelTest {
 		Scheduler scheduler = new Scheduler();
 
 		Job job = scheduler.schedule("job", doNothing(), Schedules.fixedDelaySchedule(Duration.ofMillis(1)));
-		Thread.sleep(25L);
 
-		scheduler.cancel("job").toCompletableFuture().get(1, TimeUnit.SECONDS);
+		// the stats are only meaningful once the job has been effectively executed
+		waitOn(scheduler, () -> job.executionsCount() >= 1, GUARD_TIMEOUT_IN_MILLIS);
+		assertThat(job.executionsCount())
+			.as("the first job must have been executed at least once before being cancelled")
+			.isGreaterThanOrEqualTo(1);
+
+		scheduler.cancel("job").toCompletableFuture().get(GUARD_TIMEOUT_IN_MILLIS, TimeUnit.MILLISECONDS);
 		int beforeScheduledAgainCount = job.executionsCount();
 		assertThat(beforeScheduledAgainCount).as("First job must have enough time to execute").isGreaterThan(0);
 
@@ -211,9 +237,19 @@ public class SchedulerCancelTest {
 			scheduledExecutions.add(ScheduledExecution.of(currentTimeInMillis, executionsCount, lastExecutionEndedTimeInMillis));
 			return currentTimeInMillis;
 		});
-		Thread.sleep(25L);
+		// the schedule is evaluated once when the job is scheduled, so an additional entry
+		// proves that the job has been executed and re-planned
+		int entriesBeforeFirstExecution = scheduledExecutions.size();
+		waitOn(
+			scheduler,
+			() -> scheduledExecutions.size() > entriesBeforeFirstExecution,
+			GUARD_TIMEOUT_IN_MILLIS
+		);
 		scheduler.gracefullyShutdown();
 
+		assertThat(scheduledExecutions)
+			.as("the re-scheduled job must have been executed and re-planned at least once")
+			.isNotEmpty();
 		for(ScheduledExecution scheduledExecution : scheduledExecutions) {
 			assertThat(scheduledExecution.executionsCount).isGreaterThanOrEqualTo(beforeScheduledAgainCount);
 			assertThat(scheduledExecution.lastExecutionEndedTimeInMillis).isNotNull();
