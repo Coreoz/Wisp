@@ -200,6 +200,27 @@ In this example:
 - The thread pool can grow up to 15 threads to run the jobs,
 - Idle threads for at least an hour will be removed from the pool, until the 2 minimum threads remain.
 
+Time source
+-----------
+
+By default the scheduler reads the current time from the system clock (`Clock.systemDefaultZone()`).
+A custom `java.time.Clock` can be provided, which is useful for testing or to control the scheduler time:
+```java
+Scheduler scheduler = new Scheduler(
+    SchedulerConfig
+        .builder()
+        .clock(Clock.offset(Clock.systemDefaultZone(), Duration.ofHours(1)))
+        .build()
+);
+```
+`Clock.offset` keeps time flowing while shifting its origin, so the measured durations stay meaningful.
+A `Clock.fixed` freezes the timestamps (and therefore the measured durations): it is only useful for assertions
+about scheduling arithmetic, not to measure durations.
+
+The `timeProvider(TimeProvider)` builder method remains available for 2.x compatibility, but it is deprecated:
+the provided `TimeProvider` is adapted to a `Clock`. If both `clock(...)` and `timeProvider(...)` are called,
+the last call wins.
+
 Plume Framework integration
 ---------------------------
 

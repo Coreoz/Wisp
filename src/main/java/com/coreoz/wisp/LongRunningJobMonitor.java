@@ -1,5 +1,6 @@
 package com.coreoz.wisp;
 
+import java.time.Clock;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
@@ -24,7 +25,7 @@ public class LongRunningJobMonitor implements Runnable {
 	public static final Duration DEFAULT_THRESHOLD_DETECTION = Duration.ofMinutes(5);
 
 	private final Scheduler scheduler;
-	private final TimeProvider timeProvider;
+	private final Clock clock;
 	private final long detectionThresholdInMillis;
 	private final Map<Job, LongRunningJobInfo> longRunningJobs;
 
@@ -32,11 +33,11 @@ public class LongRunningJobMonitor implements Runnable {
 	 * Create a new {@link LongRunningJobMonitor}.
 	 * @param scheduler The scheduler that will be monitored
 	 * @param detectionThreshold The threshold after which a message will be logged if the job takes longer to execute
-	 * @param timeProvider The time provider used to calculate long running jobs
+	 * @param clock The clock used to calculate long running jobs
 	 */
-	public LongRunningJobMonitor(Scheduler scheduler, Duration detectionThreshold, TimeProvider timeProvider) {
+	public LongRunningJobMonitor(Scheduler scheduler, Duration detectionThreshold, Clock clock) {
 		this.scheduler = scheduler;
-		this.timeProvider = timeProvider;
+		this.clock = clock;
 		this.detectionThresholdInMillis = detectionThreshold.toMillis();
 
 		this.longRunningJobs = new HashMap<>();
@@ -46,9 +47,22 @@ public class LongRunningJobMonitor implements Runnable {
 	 * Create a new {@link LongRunningJobMonitor}.
 	 * @param scheduler The scheduler that will be monitored
 	 * @param detectionThreshold The threshold after which a message will be logged if the job takes longer to execute
+	 * @param timeProvider The time provider used to calculate long running jobs
+	 * @deprecated Use {@link #LongRunningJobMonitor(Scheduler, Duration, Clock)} instead.
+	 * It will be deleted in version 3.0.0.
+	 */
+	@Deprecated
+	public LongRunningJobMonitor(Scheduler scheduler, Duration detectionThreshold, TimeProvider timeProvider) {
+		this(scheduler, detectionThreshold, SchedulerConfig.clockFromTimeProvider(timeProvider));
+	}
+
+	/**
+	 * Create a new {@link LongRunningJobMonitor}.
+	 * @param scheduler The scheduler that will be monitored
+	 * @param detectionThreshold The threshold after which a message will be logged if the job takes longer to execute
 	 */
 	public LongRunningJobMonitor(Scheduler scheduler, Duration detectionThreshold) {
-		this(scheduler, detectionThreshold, SchedulerConfig.DEFAULT_TIME_PROVIDER);
+		this(scheduler, detectionThreshold, SchedulerConfig.DEFAULT_CLOCK);
 	}
 
 	/**
@@ -56,7 +70,7 @@ public class LongRunningJobMonitor implements Runnable {
 	 * @param scheduler The scheduler that will be monitored
 	 */
 	public LongRunningJobMonitor(Scheduler scheduler) {
-		this(scheduler, DEFAULT_THRESHOLD_DETECTION, SchedulerConfig.DEFAULT_TIME_PROVIDER);
+		this(scheduler, DEFAULT_THRESHOLD_DETECTION, SchedulerConfig.DEFAULT_CLOCK);
 	}
 
 	/**
@@ -65,7 +79,7 @@ public class LongRunningJobMonitor implements Runnable {
 	 */
 	@Override
 	public void run() {
-		long currentTime = timeProvider.currentTime();
+		long currentTime = clock.millis();
 		for(Job job : scheduler.jobStatus()) {
 			cleanUpLongJobIfItHasFinishedExecuting(currentTime, job);
 			detectLongRunningJob(currentTime, job);

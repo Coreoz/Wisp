@@ -1,5 +1,6 @@
 package com.coreoz.wisp;
 
+import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -22,7 +23,6 @@ import org.slf4j.LoggerFactory;
 import com.coreoz.wisp.schedule.Schedule;
 import com.coreoz.wisp.stats.SchedulerStats;
 import com.coreoz.wisp.stats.ThreadPoolStats;
-import com.coreoz.wisp.time.SystemTimeProvider;
 import com.coreoz.wisp.time.TimeProvider;
 
 import lombok.SneakyThrows;
@@ -51,7 +51,7 @@ public final class Scheduler implements AutoCloseable {
 	public static final long DEFAULT_MINIMUM_DELAY_IN_MILLIS_TO_REPLACE_JOB = 10L;
 
 	private final ThreadPoolExecutor threadPoolExecutor;
-	private final TimeProvider timeProvider;
+	private final Clock clock;
 	private final AtomicBoolean launcherNotifier;
 
 	// jobs
@@ -87,16 +87,16 @@ public final class Scheduler implements AutoCloseable {
      * {@code SchedulerConfig#getThreadsKeepAliveTime() < 0}<br>
      * {@code SchedulerConfig#getMaxThreads() <= 0}<br>
      * {@code SchedulerConfig#getMaxThreads() < SchedulerConfig#getMinThreads()}
-     * @throws NullPointerException if {@code SchedulerConfig#getTimeProvider()} is {@code null}
+     * @throws NullPointerException if {@code SchedulerConfig#getClock()} is {@code null}
 	 */
 	public Scheduler(SchedulerConfig config) {
-		if(config.getTimeProvider() == null) {
-			throw new NullPointerException("The timeProvider cannot be null");
+		if(config.getClock() == null) {
+			throw new NullPointerException("The clock cannot be null");
 		}
 
 		this.indexedJobsByName = new ConcurrentHashMap<>();
 		this.nextExecutionsOrder = new ArrayList<>();
-		this.timeProvider = config.getTimeProvider();
+		this.clock = config.getClock();
 		this.launcherNotifier = new AtomicBoolean(true);
 		this.cancelHandles = new ConcurrentHashMap<>();
 		this.threadPoolExecutor = new ScalingThreadPoolExecutor(
@@ -121,7 +121,7 @@ public final class Scheduler implements AutoCloseable {
 	 */
 	@Deprecated
 	public Scheduler(int maxThreads, long minimumDelayInMillisToReplaceJob) {
-		this(maxThreads, minimumDelayInMillisToReplaceJob, new SystemTimeProvider());
+		this(SchedulerConfig.builder().maxThreads(maxThreads).clock(SchedulerConfig.DEFAULT_CLOCK).build());
 	}
 
 	/**
@@ -179,7 +179,7 @@ public final class Scheduler implements AutoCloseable {
 		String name = nullableName == null ? runnable.toString() : nullableName;
 
 		Job job = prepareJob(name, runnable, when);
-		long currentTimeInMillis = timeProvider.currentTime();
+		long currentTimeInMillis = clock.millis();
 		if(when.nextExecutionInMillis(
 			currentTimeInMillis,
 			job.executionsCount(),
@@ -377,7 +377,7 @@ public final class Scheduler implements AutoCloseable {
 		job.runningJob(null);
 
 		// next execution time calculation
-		long currentTimeInMillis = timeProvider.currentTime();
+		long currentTimeInMillis = clock.millis();
 		try {
 			job.nextExecutionTimeInMillis(
 				job.schedule().nextExecutionInMillis(
@@ -432,7 +432,7 @@ public final class Scheduler implements AutoCloseable {
 			synchronized (this) {
 				if(nextExecutionsOrder.size() > 0) {
 					timeBeforeNextExecution = nextExecutionsOrder.get(0).nextExecutionTimeInMillis()
-						- timeProvider.currentTime();
+						- clock.millis();
 				}
 			}
 
@@ -484,7 +484,7 @@ public final class Scheduler implements AutoCloseable {
 	 * @param jobToRun the job to execute
 	 */
 	private void runJob(Job jobToRun) {
-		long startExecutionTime = timeProvider.currentTime();
+		long startExecutionTime = clock.millis();
 		long timeBeforeNextExecution = jobToRun.nextExecutionTimeInMillis() - startExecutionTime;
 		if(timeBeforeNextExecution < 0) {
 			logger.debug("Job '{}' execution is {}ms late", jobToRun.name(), -timeBeforeNextExecution);
@@ -499,13 +499,13 @@ public final class Scheduler implements AutoCloseable {
 			logger.error("Error during job '{}' execution", jobToRun.name(), t);
 		}
 		jobToRun.executionsCount(jobToRun.executionsCount() + 1);
-		jobToRun.lastExecutionEndedTimeInMillis(timeProvider.currentTime());
+		jobToRun.lastExecutionEndedTimeInMillis(clock.millis());
 		jobToRun.threadRunningJob(null);
 
 		if(logger.isDebugEnabled()) {
 			logger.debug(
 				"Job '{}' executed in {}ms", jobToRun.name(),
-				timeProvider.currentTime() - startExecutionTime
+				clock.millis() - startExecutionTime
 			);
 		}
 

@@ -4,7 +4,10 @@ import static com.coreoz.wisp.Utils.waitOn;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.Assert.fail;
 
+import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneId;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -18,7 +21,7 @@ import com.coreoz.wisp.Utils.LatchJob;
 import com.coreoz.wisp.Utils.SingleJob;
 import com.coreoz.wisp.schedule.Schedules;
 import com.coreoz.wisp.stats.SchedulerStats;
-import com.coreoz.wisp.time.SystemTimeProvider;
+import com.coreoz.wisp.time.TimeProvider;
 
 public class SchedulerTest {
 
@@ -129,15 +132,17 @@ public class SchedulerTest {
 
 	@Test
 	public void should_not_launch_job_early() throws InterruptedException {
-		SystemTimeProvider timeProvider = new SystemTimeProvider();
+		// An offset clock proves that the job timestamps come from the configured clock:
+		// a scheduler using the system clock would report timestamps about one hour in the past.
+		Clock clock = Clock.offset(Clock.systemDefaultZone(), Duration.ofHours(1));
 		Scheduler scheduler = new Scheduler(SchedulerConfig
 			.builder()
 			.maxThreads(1)
-			.timeProvider(timeProvider)
+			.clock(clock)
 			.build()
 		);
 		SingleJob job1 = new SingleJob();
-		long beforeExecutionTime = timeProvider.currentTime();
+		long beforeExecutionTime = clock.millis();
 		Duration jobIntervalTime = Duration.ofMillis(40);
 
 		Job job = scheduler.schedule(
@@ -365,8 +370,62 @@ public class SchedulerTest {
 		scheduler.remove(job.name());
 	}
 
-        @Test(expected = NullPointerException.class)
-        public void should_fail_if_time_provider_is_null() {
-	    new Scheduler(SchedulerConfig.builder().maxThreads(1).timeProvider(null).build());
+	@Test(expected = NullPointerException.class)
+	public void should_fail_if_clock_is_null() {
+		new Scheduler(SchedulerConfig.builder().maxThreads(1).clock(null).build());
+	}
+
+	@Test
+	public void time_provider_and_clock_configurations_should_expose_the_same_time_source() {
+		TimeProvider timeProvider = () -> 1_234_567_890_000L;
+		Clock clock = Clock.fixed(Instant.ofEpochMilli(1_234_567_890_000L), ZoneId.systemDefault());
+
+		SchedulerConfig viaTimeProvider = SchedulerConfig.builder().timeProvider(timeProvider).build();
+		SchedulerConfig viaClock = SchedulerConfig.builder().clock(clock).build();
+
+		assertThat(viaTimeProvider.getClock().millis()).isEqualTo(viaClock.getClock().millis());
+		assertThat(viaTimeProvider.getTimeProvider().currentTime()).isEqualTo(viaClock.getClock().millis());
+	}
+
+	@Test
+	public void the_last_time_source_configured_should_win() {
+		TimeProvider timeProvider = () -> 1_234_567_890_000L;
+		Clock otherClock = Clock.fixed(Instant.ofEpochMilli(1_000_000_000_000L), ZoneId.systemDefault());
+
+		SchedulerConfig config = SchedulerConfig.builder()
+			.clock(otherClock)
+			.timeProvider(timeProvider)
+			.build();
+
+		assertThat(config.getClock().millis()).isEqualTo(1_234_567_890_000L);
+	}
+
+	@Test
+	public void the_deprecated_time_provider_should_configure_the_scheduler_time_source() throws InterruptedException {
+		Clock clock = Clock.offset(Clock.systemDefaultZone(), Duration.ofHours(1));
+		Scheduler scheduler = new Scheduler(SchedulerConfig
+			.builder()
+			.maxThreads(1)
+			.timeProvider(clock::millis)
+			.build()
+		);
+		SingleJob job1 = new SingleJob();
+		long beforeExecutionTime = clock.millis();
+		Duration jobIntervalTime = Duration.ofMillis(40);
+
+		Job job = scheduler.schedule(
+			"job1",
+			job1,
+			Schedules.executeOnce(Schedules.fixedDelaySchedule(jobIntervalTime))
+		);
+		Thread thread1 = new Thread(() -> {
+			waitOn(job1, () -> job1.countExecuted.get() > 0, 10000);
+		});
+		thread1.start();
+		thread1.join();
+		scheduler.gracefullyShutdown();
+
+		assertThat(job.lastExecutionEndedTimeInMillis() - beforeExecutionTime)
+			.isGreaterThanOrEqualTo(jobIntervalTime.toMillis());
 	}
 }
