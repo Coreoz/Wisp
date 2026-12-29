@@ -8,6 +8,7 @@ import java.time.Duration;
 import java.util.Queue;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -23,6 +24,37 @@ import lombok.Value;
  * Tests about {@link Scheduler#cancel(String)} only
  */
 public class SchedulerCancelTest {
+
+	@Test
+	public void cancel_should_complete_when_a_running_job_finishes_during_shutdown() throws Exception {
+		Scheduler scheduler = new Scheduler();
+		CountDownLatch running = new CountDownLatch(1);
+		CountDownLatch release = new CountDownLatch(1);
+		try {
+			Job job = scheduler.schedule("job", () -> {
+				running.countDown();
+				try {
+					release.await();
+				} catch (InterruptedException e) {
+					Thread.currentThread().interrupt();
+				}
+			}, Schedules.fixedDelaySchedule(Duration.ofMillis(1)));
+			assertThat(running.await(2, TimeUnit.SECONDS)).isTrue();
+			CompletionStage<Job> cancellation = scheduler.cancel("job");
+			scheduler.gracefullyShutdown(Duration.ZERO);
+			assertThat(cancellation.toCompletableFuture().isDone()).isFalse();
+			assertThat(scheduler.cancel("job")).isSameAs(cancellation);
+			assertThat(job.status()).isEqualTo(JobStatus.RUNNING);
+
+			release.countDown();
+			assertThat(cancellation.toCompletableFuture().get(2, TimeUnit.SECONDS)).isSameAs(job);
+			assertThat(job.status()).isEqualTo(JobStatus.DONE);
+			assertThat(job.executionsCount()).isEqualTo(1);
+		} finally {
+			release.countDown();
+			scheduler.gracefullyShutdown();
+		}
+	}
 
 	@Test
 	public void cancel_should_throw_IllegalArgumentException_if_the_job_name_does_not_exist() {

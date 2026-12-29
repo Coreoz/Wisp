@@ -312,15 +312,14 @@ public final class Scheduler implements AutoCloseable {
 			synchronized (this) {
 				shuttingDown = true;
 				threadPoolExecutor.shutdown();
-			}
 
-			// stops jobs that have not yet started to be executed
-			for(Job job : jobStatus()) {
-				Runnable runningJob = job.runningJob();
-				if(runningJob != null) {
-					threadPoolExecutor.remove(runningJob);
+				// A worker that already claimed the job will finish its cancellation on return.
+				for(Job job : jobStatus()) {
+					Runnable runningJob = job.runningJob();
+					if(runningJob == null || threadPoolExecutor.remove(runningJob)) {
+						finishJob(job);
+					}
 				}
-				job.status(JobStatus.DONE);
 			}
 			synchronized (launcherNotifier) {
 				launcherNotifier.set(false);
@@ -373,8 +372,10 @@ public final class Scheduler implements AutoCloseable {
 	}
 
 	private synchronized void scheduleNextExecution(Job job) {
-		// clean up
-		job.runningJob(null);
+		if(shuttingDown) {
+			finishJob(job);
+			return;
+		}
 
 		// next execution time calculation
 		long currentTimeInMillis = timeProvider.currentTime();
@@ -396,6 +397,7 @@ public final class Scheduler implements AutoCloseable {
 
 		// next execution planning
 		if(job.nextExecutionTimeInMillis() >= currentTimeInMillis) {
+			job.runningJob(null);
 			job.status(JobStatus.SCHEDULED);
 			nextExecutionsOrder.add(job);
 			nextExecutionsOrder.sort(Comparator.comparing(
@@ -412,12 +414,16 @@ public final class Scheduler implements AutoCloseable {
 				job.name(),
 				Instant.ofEpochMilli(job.nextExecutionTimeInMillis())
 			);
-			job.status(JobStatus.DONE);
+			finishJob(job);
+		}
+	}
 
-			CompletableFuture<Job> cancelHandle = cancelHandles.remove(job.name());
-			if(cancelHandle != null) {
-				cancelHandle.complete(job);
-			}
+	private void finishJob(Job job) {
+		job.runningJob(null);
+		job.status(JobStatus.DONE);
+		CompletableFuture<Job> cancelHandle = cancelHandles.remove(job.name());
+		if(cancelHandle != null) {
+			cancelHandle.complete(job);
 		}
 	}
 
@@ -509,12 +515,7 @@ public final class Scheduler implements AutoCloseable {
 			);
 		}
 
-		if(shuttingDown) {
-			return;
-		}
-		synchronized (this) {
-			scheduleNextExecution(jobToRun);
-		}
+		scheduleNextExecution(jobToRun);
 	}
 
 	@Override
